@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { callClaude } from "./claude.js";
 import type { Config, RepoConfig } from "./config.js";
 import { workerTools, type Outcome } from "./pipeline.js";
@@ -27,13 +27,22 @@ function clip(text: string, max: number): string {
   return text.length > max ? text.slice(0, max) + "\n… (truncated)" : text;
 }
 
-/** A file as it is on the repo's default branch (origin first), never a worker's worktree. */
+/**
+ * A file as it is on the repo's default branch (origin first), never a worker's worktree.
+ * A tracked symlink is followed once. CLAUDE.md falls back to AGENTS.md, for repos that track
+ * only AGENTS.md and keep CLAUDE.md as an ignored local link to it.
+ */
 export async function fromTarget(repo: RepoConfig, file: string): Promise<string> {
   for (const ref of [`origin/${repo.defaultBranch}`, repo.defaultBranch]) {
     const r = await git(["show", `${ref}:${file}`], repo.path);
-    if (r.code === 0) return r.stdout;
+    if (r.code !== 0) continue;
+    const mode = (await git(["ls-tree", ref, "--", file], repo.path)).stdout.split(" ")[0];
+    if (mode !== "120000") return r.stdout;
+    const target = posix.join(posix.dirname(file), r.stdout.trim());
+    const linked = await git(["show", `${ref}:${target}`], repo.path);
+    return linked.code === 0 ? linked.stdout : "";
   }
-  return "";
+  return file === "CLAUDE.md" ? fromTarget(repo, "AGENTS.md") : "";
 }
 
 function describe(o: Outcome): string {

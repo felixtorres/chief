@@ -386,6 +386,66 @@ describe("approving and rejecting recipes", () => {
     rmSync(hook);
   });
 
+  it("adds a CLAUDE.md rule to the tracked AGENTS.md when CLAUDE.md is an ignored local link to it", async () => {
+    const { symlinkSync } = await import("node:fs");
+    process.env.FAKE_REFLECT = reply(proposal({ kind: "claude-rule", text: "Run make test-era before reporting blocked", dedupeKey: "run-test-era" }));
+    const { cfg, chief, repo } = await bumpyRun();
+    // Like dsl: AGENTS.md is tracked, CLAUDE.md is gitignored and symlinked to it locally.
+    const g = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "pipe" }).toString();
+    writeFileSync(join(repo, "AGENTS.md"), "# Agents\n\nBe nice.\n");
+    writeFileSync(join(repo, ".gitignore"), "CLAUDE.md\n");
+    g("add", "AGENTS.md", ".gitignore");
+    g("commit", "-q", "-m", "agents");
+    symlinkSync("AGENTS.md", join(repo, "CLAUDE.md"));
+    const r = chief.recipes.all()[0]!;
+    moveRecipe(cfg.boardPath, r.id, "Ready");
+    await chief.tick();
+
+    expect(chief.recipes.get(r.id)!.status).toBe("applied");
+    const card = readBoard(cfg.boardPath).lane("Pass")!.cards.find((c) => c.recipe === r.id)!;
+    const branch = /`(chief\/[^`]+)`/.exec(card.status)![1]!;
+    expect(g("diff", "--name-only", `main..${branch}`).trim()).toBe("AGENTS.md");
+    expect(g("show", `${branch}:AGENTS.md`)).toMatch(/Be nice\.\n\n## Chief recipes\n\n<!--.*-->\n- Run make test-era before reporting blocked\n$/);
+    expect(g("log", "-1", "--format=%s", branch)).toMatch(/^docs\(repo\): add AGENTS\.md rule/);
+  });
+
+  it("picks the tracked file for a rule line, or says why there is none", async () => {
+    const { symlinkSync } = await import("node:fs");
+    const { ruleFileIn } = await import("../src/pipeline.js");
+    const repo = makeRepo(tmp());
+    const g = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "pipe" });
+    expect(await ruleFileIn(repo, "CLAUDE.md")).toEqual({ file: "CLAUDE.md" }); // not there yet: created
+    writeFileSync(join(repo, ".gitignore"), "CLAUDE.md\n");
+    g("add", ".gitignore");
+    g("commit", "-q", "-m", "ignore");
+    expect(await ruleFileIn(repo, "CLAUDE.md")).toEqual({ problem: expect.stringMatching(/CLAUDE\.md is gitignored/) });
+    // A tracked CLAUDE.md symlink resolves to the file it points at.
+    writeFileSync(join(repo, ".gitignore"), "");
+    writeFileSync(join(repo, "AGENTS.md"), "# Agents\n");
+    symlinkSync("AGENTS.md", join(repo, "CLAUDE.md"));
+    g("add", "-A");
+    g("commit", "-q", "-m", "link");
+    expect(await ruleFileIn(repo, "CLAUDE.md")).toEqual({ file: "AGENTS.md" });
+    expect(await ruleFileIn(repo, "AGENTS.md")).toEqual({ file: "AGENTS.md" });
+  });
+
+  it("shows the reflector AGENTS.md when the repo tracks no CLAUDE.md, and follows a tracked link", async () => {
+    const { symlinkSync } = await import("node:fs");
+    const { fromTarget } = await import("../src/reflect.js");
+    const path = makeRepo(tmp());
+    const g = (...args: string[]) => execFileSync("git", args, { cwd: path, stdio: "pipe" });
+    const repo = { path, defaultBranch: "main" } as Parameters<typeof fromTarget>[0];
+    writeFileSync(join(path, "AGENTS.md"), "# Agents\n");
+    g("add", "AGENTS.md");
+    g("commit", "-q", "-m", "agents");
+    expect(await fromTarget(repo, "CLAUDE.md")).toBe("# Agents\n");
+    symlinkSync("AGENTS.md", join(path, "CLAUDE.md"));
+    g("add", "CLAUDE.md");
+    g("commit", "-q", "-m", "link");
+    expect(await fromTarget(repo, "CLAUDE.md")).toBe("# Agents\n");
+    expect(await fromTarget(repo, "REVIEW.md")).toBe("");
+  });
+
   it("tells a hook that could not run from one that refused", async () => {
     const { hookCouldNotRun } = await import("../src/pipeline.js");
     expect(hookCouldNotRun("sh: ./node_modules/.bin/turbo: No such file or directory\nexit status 127")).toBe(true);

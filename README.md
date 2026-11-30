@@ -173,7 +173,7 @@ The reflector proposes up to 2 rules, preferring the most mechanical one that wo
 | Kind | Card label | When you approve it |
 |---|---|---|
 | `lint-card` | `📖 lint:` | Chief cooks it as a normal card: the worker adds a lint rule, test or script that enforces the rule |
-| `claude-rule` | `📖 CLAUDE.md:` | one line under `## Chief recipes` in the repo's CLAUDE.md, as a draft PR |
+| `claude-rule` | `📖 CLAUDE.md:` | one line under `## Chief recipes` in the repo's CLAUDE.md, as a draft PR. If the repo tracks only `AGENTS.md` and keeps CLAUDE.md as an ignored local link to it, or tracks CLAUDE.md as a symlink, the line goes in the file git tracks |
 | `review-rule` | `📖 REVIEW.md:` | one line under `## Chief recipes` in REVIEW.md, as a draft PR |
 | `allow-tool` | `📖 allow:` | added to `learned.json` (local, per repo), so workers may run that command from the next card on |
 

@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { hookCouldNotRun, openOrUpdateDraftPr, pushBranch } from "./ado.js";
 
 export { hookCouldNotRun };
@@ -650,10 +650,38 @@ async function commitWithConventionalMessage(
   return { rejected: last };
 }
 
+/**
+ * The file a rule line goes in, relative to the worktree: the file git tracks. A tracked
+ * symlink (CLAUDE.md -> AGENTS.md) resolves to its target. An untracked, gitignored CLAUDE.md
+ * (some repos keep it as a local link to AGENTS.md) means AGENTS.md when that is tracked.
+ * An untracked file that isn't ignored is created. Otherwise there is nothing Chief can commit.
+ */
+export async function ruleFileIn(worktree: string, file: string): Promise<{ file: string } | { problem: string }> {
+  const tracked = async (f: string) => (await git(["ls-files", "-s", "--", f], worktree)).stdout.trim();
+  const entry = await tracked(file);
+  if (entry) {
+    if (!entry.startsWith("120000")) return { file };
+    const target = relative(worktree, resolve(worktree, dirname(file), readlinkSync(join(worktree, file))));
+    if (target.startsWith("..") || isAbsolute(target) || !(await tracked(target))) {
+      return { problem: `${file} is a symlink to ${target}, which isn't a tracked file in this repo` };
+    }
+    return { file: target.split(sep).join("/") };
+  }
+  if ((await git(["check-ignore", "-q", "--", file], worktree)).code !== 0) return { file };
+  if (file === "CLAUDE.md" && (await tracked("AGENTS.md"))) return { file: "AGENTS.md" };
+  return { problem: `${file} is gitignored in this repo, so a rule there can't go in a PR. Track it, or keep the repo's agent rules in a tracked AGENTS.md` };
+}
+
 export async function applyRule(cfg: Config, input: RuleInput, log: Log = () => {}): Promise<Outcome> {
   const title = `recipe ${input.file}`;
   const { branch, worktree, base } = await prepareWorktree(cfg, { id: input.id, title, repo: input.repo });
   const blocked = (reason: string): Outcome => ({ status: "blocked", reason, summary: "", rounds: 0, branch, worktree, category: "other" });
+  const resolved = await ruleFileIn(worktree, input.file);
+  if ("problem" in resolved) return blocked(resolved.problem);
+  if (resolved.file !== input.file) {
+    log(`[${input.id}] ${input.file} isn't a tracked file here; adding the rule to ${resolved.file}`);
+    input = { ...input, file: resolved.file };
+  }
   // A retry finds the last attempt's leftovers: drop anything uncommitted (this is Chief's own
   // recipe worktree), and if the rule was already committed, go straight on to the PR.
   await git(["reset", "--quiet", "--hard", "HEAD"], worktree);
