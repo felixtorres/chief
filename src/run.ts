@@ -91,8 +91,17 @@ export function sh(command: string, cwd: string, timeoutMs?: number): Promise<Ru
   return run("/bin/sh", ["-c", command], { cwd, timeoutMs });
 }
 
-export function git(args: string[], cwd: string): Promise<RunResult> {
-  return run("git", args, { cwd });
+/** Git subcommands that talk to origin and can hang on a dead SSH connection. */
+const NETWORK_GIT = new Set(["fetch", "pull", "ls-remote"]);
+export const NETWORK_GIT_TIMEOUT_MS = 5 * 60_000;
+
+/**
+ * Run git. A fetch, pull or ls-remote is killed after NETWORK_GIT_TIMEOUT_MS: an SSH session
+ * that stalls never exits on its own, and one hung fetch would stop the daemon's poll loop.
+ * Push is left alone, since its pre-push hooks may run the test suite.
+ */
+export function git(args: string[], cwd: string, timeoutMs = NETWORK_GIT.has(args[0] ?? "") ? NETWORK_GIT_TIMEOUT_MS : undefined): Promise<RunResult> {
+  return run("git", args, { cwd, timeoutMs });
 }
 
 export function tail(text: string, max = 3000): string {

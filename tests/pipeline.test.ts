@@ -549,3 +549,17 @@ describe("helpers", () => {
     expect(tools.filter((t) => t === "Read")).toHaveLength(1);
   });
 });
+
+describe("git", () => {
+  it("kills a fetch that hangs, so one stalled connection can't stop the poll loop", async () => {
+    const { git, NETWORK_GIT_TIMEOUT_MS } = await import("../src/run.js");
+    const repo = makeRepo(tmp());
+    const started = Date.now();
+    // A remote whose transport never answers, like an SSH session that stalled.
+    const r = await git(["-c", "protocol.ext.allow=always", "fetch", "ext::sleep 30"], repo, 500);
+    expect(r.timedOut).toBe(true);
+    expect(r.code).not.toBe(0);
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(NETWORK_GIT_TIMEOUT_MS).toBeGreaterThan(0);
+  });
+});
