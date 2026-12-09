@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { buildClaudeArgs } from "../src/claude.js";
 import { parseConfig } from "../src/config.js";
-import { briefFeedback, cook, failureSignature, isRuleFile, newFailures, parseReview, readableOutput, slugify, workerTools } from "../src/pipeline.js";
+import { briefFeedback, cook, failureSignature, hookRejection, isRuleFile, newFailures, parseReview, readableOutput, slugify, workerTools } from "../src/pipeline.js";
 import { RunLog, tildify } from "../src/trace.js";
 import { addOrigin, azCalls, fakeCalls, makeConfig, makeRepo, resetFakeEnv, tmp } from "./helpers.js";
 
@@ -120,6 +120,26 @@ describe("cook", () => {
     const log = execFileSync("git", ["log", "--format=%s", out.branch], { cwd: repo }).toString();
     expect(log).toContain("feat(demo): add feature file");
     expect(log).not.toContain("chief:");
+  });
+
+  it("names the commit-msg hook and its rejection, not the build logs of hooks that passed", async () => {
+    process.env.FAKE_WORKER = "conventional";
+    const { cfg, input, repo } = setup();
+    const pre = join(repo, ".git", "hooks", "pre-commit");
+    writeFileSync(pre, '#!/bin/sh\ni=0; while [ $i -lt 300 ]; do echo "@demo:build: build log line $i"; i=$((i+1)); done\nexit 0\n');
+    chmodSync(pre, 0o755);
+    const msg = join(repo, ".git", "hooks", "commit-msg");
+    writeFileSync(msg, '#!/bin/sh\nif grep -q "^chief:" "$1"; then printf "\\033[31m✖   header must not be longer than 100 characters [header-max-length]\\033[0m\\n" >&2; exit 1; fi\n');
+    chmodSync(msg, 0o755);
+    const out = await cook(cfg, input);
+    expect(out.status).toBe("pass");
+    const worker2 = fakeCalls().filter((c) => !c.prompt.includes("REVIEWER"))[1]!;
+    expect(worker2.prompt).toContain("commit-msg hook (the message `chief: Add feature file`)");
+    expect(worker2.prompt).toContain("✖   header must not be longer than 100 characters [header-max-length]");
+    expect(worker2.prompt).toContain("short subject line");
+    expect(worker2.prompt).not.toContain("build log line");
+    expect(worker2.prompt).not.toContain("pre-commit hook:");
+    expect(worker2.prompt).not.toContain("\x1b[");
   });
 
   it("writes a run log with every tool call, the checks, the review and the outcome", async () => {
@@ -561,5 +581,47 @@ describe("git", () => {
     expect(r.code).not.toBe(0);
     expect(Date.now() - started).toBeLessThan(10_000);
     expect(NETWORK_GIT_TIMEOUT_MS).toBeGreaterThan(0);
+  });
+});
+
+describe("hookRejection", () => {
+  const lefthook = [
+    "\x1b[38;2;56;56;56m╭────────────────────╮\x1b[m",
+    "\x1b[38;2;56;56;56m│\x1b[m 🥊 lefthook  v2.1.8  hook:  \x1b[1mcommit-msg\x1b[m │",
+    "╰────────────────────╯",
+    "┃  typecheck ❯ ",
+    ...Array.from({ length: 200 }, (_, i) => `@nex/web:typecheck: cache hit, replaying logs ${i}`),
+    "@nex/web:typecheck: svelte-check found 0 errors and 0 warnings",
+    "┃  commitlint ❯ ",
+    "⧗   --- input ---",
+    "feat(chat-embed): a subject that runs on well past the limit",
+    "✖   header must not be longer than 100 characters, current length is 105 [header-max-length]",
+    "",
+    "✖   found 1 problems, 0 warnings",
+    "ⓘ   Get help: https://github.com/conventional-changelog/commitlint/#what-is-commitlint",
+    "exit status 1",
+    "\x1b[38;2;56;56;56m  ────────────────────────────────────\x1b[m",
+    "summary: (done in 1.88 seconds)",
+    "✔️ typecheck (2.72 seconds)",
+    "🥊 commitlint (1.88 seconds)",
+  ].join("\n");
+
+  it("keeps only lefthook's failed steps and their error lines", () => {
+    const text = hookRejection(lefthook);
+    expect(text).toBe(
+      "Failed hook step: commitlint\ncommitlint:\n" +
+        "✖   header must not be longer than 100 characters, current length is 105 [header-max-length]\n" +
+        "✖   found 1 problems, 0 warnings",
+    );
+  });
+
+  it("keeps a failed step's last lines when none reads as an error", () => {
+    const text = hookRejection("┃  fmt ❯ \nwould reformat a.ts\nwould reformat b.ts\nsummary: (done in 1 seconds)\n🥊 fmt (0.5 seconds)");
+    expect(text).toBe("Failed hook step: fmt\nfmt:\nwould reformat a.ts\nwould reformat b.ts");
+  });
+
+  it("gives other hook managers the end of their output, ANSI stripped", () => {
+    const text = hookRejection("husky - pre-commit\n\x1b[31mlint-staged failed\x1b[0m\n");
+    expect(text).toBe("husky - pre-commit\nlint-staged failed");
   });
 });

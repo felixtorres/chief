@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { hookCouldNotRun, openOrUpdateDraftPr, pushBranch } from "./ado.js";
 
@@ -212,17 +212,96 @@ export async function removeWorktree(cfg: Config, repo: RepoConfig, worktree?: s
   return removed;
 }
 
+/** Why the repo's commit hooks rejected a commit: which hook, and its own error lines. */
+export interface CommitRejection {
+  /** The commit-msg hook rejected the message itself. */
+  message: boolean;
+  /** The failing hooks, their steps and error lines, readable. */
+  detail: string;
+}
+
 /**
- * Safety net for work the worker left uncommitted. Returns the hook output if the
- * repo's commit hooks (commitlint etc.) reject Chief's generic message, so the
- * worker can commit with a message in the repo's own convention instead.
+ * Safety net for work the worker left uncommitted. When the repo's commit hooks reject
+ * Chief's generic message or the change, says which hook failed and why, so the worker
+ * can fix it and commit with a message in the repo's own convention.
  */
-async function commitLeftovers(worktree: string, title: string): Promise<string | undefined> {
+async function commitLeftovers(worktree: string, title: string): Promise<CommitRejection | undefined> {
   const status = await mustGit(["status", "--porcelain"], worktree);
   if (!status) return undefined;
   await mustGit(["add", "-A"], worktree);
-  const r = await git(["commit", "-m", `chief: ${title}`], worktree);
-  return r.code === 0 ? undefined : tail(`${r.stdout}\n${r.stderr}`.trim(), 1500);
+  const message = `chief: ${title}`;
+  const r = await git(["commit", "-m", message], worktree);
+  if (r.code === 0) return undefined;
+  // git stops at the first hook that fails, so its output names one; run each hook alone to know both.
+  const pre = await hookRun(worktree, "pre-commit");
+  const msg = await commitMessageRejection(worktree, message);
+  const parts = [pre && `pre-commit hook:\n${pre}`, msg && `commit-msg hook (the message \`${message}\`):\n${msg}`].filter(Boolean);
+  return { message: msg !== undefined, detail: parts.length ? parts.join("\n\n") : hookRejection(`${r.stdout}\n${r.stderr}`) };
+}
+
+/** Run one git hook: its readable rejection, or undefined if it passes or the repo has none. */
+async function hookRun(worktree: string, hook: string, args: string[] = []): Promise<string | undefined> {
+  const r = await git(["hook", "run", "--ignore-missing", hook, ...(args.length ? ["--", ...args] : [])], worktree);
+  return r.code === 0 ? undefined : hookRejection(`${r.stdout}\n${r.stderr}`);
+}
+
+/** Run only the commit-msg hook on a message: its readable rejection, or undefined if it accepts it. */
+async function commitMessageRejection(worktree: string, message: string): Promise<string | undefined> {
+  const file = resolve(worktree, await mustGit(["rev-parse", "--git-path", "CHIEF_COMMIT_MSG"], worktree));
+  writeFileSync(file, `${message}\n`);
+  try {
+    return await hookRun(worktree, "commit-msg", [file]);
+  } finally {
+    rmSync(file, { force: true });
+  }
+}
+
+const HOOK_ERROR_LINE = /✖|✗|×|\bFAIL\b|\berror\b|\bfailed\b|must not|must be|may not/i;
+
+/**
+ * A rejected commit's hook output cut down to what failed. lefthook prints every step,
+ * passing ones included (turbo build logs run to thousands of lines), then a summary that
+ * marks each failed step with 🥊: keep only those steps' sections, and of each its error
+ * lines (commitlint's ✖ lines) or, with none, its last lines. Other hook managers get the
+ * end of their output. ANSI codes are always stripped.
+ */
+export function hookRejection(output: string, maxLines = 30, maxChars = 3000): string {
+  const lines = stripAnsi(output).split("\n").map((l) => l.trimEnd());
+  const failed = [
+    ...new Set(
+      lines
+        .filter((l) => /^\s*🥊\s*\S/.test(l) && !/\blefthook\b/.test(l))
+        .map((l) => l.replace(/^\s*🥊\s*/, "").replace(/\s*\([\d.]+ seconds?\)\s*$/, "").trim()),
+    ),
+  ];
+  if (!failed.length) return readableOutput(output, maxLines, maxChars);
+  const sections = new Map<string, string[]>();
+  let current: string[] | undefined;
+  for (const l of lines) {
+    const head = /^┃\s+(.+?)\s+❯/.exec(l);
+    if (head) {
+      const step = head[1]!.trim();
+      current = failed.includes(step) ? (sections.get(step) ?? []) : undefined;
+      if (current) sections.set(step, current);
+      continue;
+    }
+    if (/^\s*─{5,}\s*$/.test(l) || /^summary:/.test(l)) current = undefined;
+    else current?.push(l);
+  }
+  const parts = failed.map((step) => {
+    const body = (sections.get(step) ?? []).filter((l) => l.trim() && !/^exit status \d+$/.test(l.trim()));
+    const errors = body.filter((l) => HOOK_ERROR_LINE.test(l));
+    const kept = (errors.length ? errors : body).slice(-maxLines);
+    return kept.length ? `${step}:\n${kept.join("\n")}` : step;
+  });
+  return tail(`Failed hook step${failed.length > 1 ? "s" : ""}: ${failed.join(", ")}\n${parts.join("\n")}`, maxChars);
+}
+
+/** What the worker is told when the repo's hooks rejected Chief's fallback commit. */
+export function commitRejectionFeedback(title: string, rejected: CommitRejection): string {
+  return rejected.message
+    ? `Your changes are not committed: this repo's hooks rejected Chief's fallback commit \`chief: ${title}\`:\n${rejected.detail}\n\n${rejected.detail.startsWith("pre-commit") ? "Fix what the pre-commit hook reports, then commit" : "Commit"} them yourself (git add, git commit) with a message that hook accepts: this repo's convention, with a short subject line (commit-msg hooks often cap it, commonly at 72 or 100 characters). Then finish.`
+    : `Your changes are not committed: this repo's commit hooks rejected the commit:\n${rejected.detail}\n\nFix what failed, commit (git add, git commit) with a message in this repo's convention and a short subject line, then finish.`;
 }
 
 async function commitCount(worktree: string, base: string): Promise<number> {
@@ -479,11 +558,11 @@ export async function cook(cfg: Config, input: CookInput, log: Log = () => {}): 
       summary = res.text;
       if (/^\s*BLOCKED:/i.test(res.text)) return blocked(res.text.trim().split("\n")[0]! + denied, rounds, summary);
 
-      const commitError = await commitLeftovers(worktree, input.title);
-      if (commitError) {
-        runLog.add({ kind: "note", round: rounds, text: `Chief's fallback commit was rejected by the repo's commit hooks; sent back to the worker. ${commitError}` });
+      const rejected = await commitLeftovers(worktree, input.title);
+      if (rejected) {
+        runLog.add({ kind: "note", round: rounds, text: `Chief's fallback commit was rejected by the repo's ${rejected.message ? "commit-msg hook (the message)" : "commit hooks"}; sent back to the worker. ${rejected.detail}` });
         feedbackKind = "commit";
-        feedback = `Your changes are not committed: Chief's fallback commit was rejected by this repo's commit hooks:\n${commitError}\n\nCommit them yourself (git add, git commit) with a message in this repo's convention, then finish.`;
+        feedback = commitRejectionFeedback(input.title, rejected);
         continue;
       }
       if ((await commitCount(worktree, base)) === 0) {
