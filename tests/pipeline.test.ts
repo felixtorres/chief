@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { buildClaudeArgs } from "../src/claude.js";
 import { parseConfig } from "../src/config.js";
-import { briefFeedback, cook, failureSignature, hookRejection, isRuleFile, newFailures, parseReview, readableOutput, slugify, workerTools } from "../src/pipeline.js";
+import { briefFeedback, conventionalMessages, cook, failureSignature, hookRejection, isRuleFile, newFailures, parseReview, readableOutput, slugify, workerTools } from "../src/pipeline.js";
 import { RunLog, tildify } from "../src/trace.js";
 import { addOrigin, azCalls, fakeCalls, makeConfig, makeRepo, resetFakeEnv, tmp } from "./helpers.js";
 
@@ -27,7 +27,7 @@ describe("cook", () => {
     expect(out.blast).toBe("green");
     expect(out.branch).toBe("chief/abc123-add-feature-file");
     const log = execFileSync("git", ["log", "--oneline", out.branch], { cwd: repo }).toString();
-    expect(log).toContain("chief: Add feature file");
+    expect(log).toContain("feat: add feature file");
 
     const calls = fakeCalls();
     expect(calls).toHaveLength(2);
@@ -129,14 +129,14 @@ describe("cook", () => {
     writeFileSync(pre, '#!/bin/sh\ni=0; while [ $i -lt 300 ]; do echo "@demo:build: build log line $i"; i=$((i+1)); done\nexit 0\n');
     chmodSync(pre, 0o755);
     const msg = join(repo, ".git", "hooks", "commit-msg");
-    writeFileSync(msg, '#!/bin/sh\nif grep -q "^chief:" "$1"; then printf "\\033[31m✖   header must not be longer than 100 characters [header-max-length]\\033[0m\\n" >&2; exit 1; fi\n');
+    writeFileSync(msg, '#!/bin/sh\nif grep -qE "^[a-z]+: " "$1"; then printf "\\033[31m✖   scope may not be empty [scope-empty]\\033[0m\\n" >&2; exit 1; fi\n');
     chmodSync(msg, 0o755);
     const out = await cook(cfg, input);
     expect(out.status).toBe("pass");
     const worker2 = fakeCalls().filter((c) => !c.prompt.includes("REVIEWER"))[1]!;
-    expect(worker2.prompt).toContain("commit-msg hook (the message `chief: Add feature file`)");
-    expect(worker2.prompt).toContain("✖   header must not be longer than 100 characters [header-max-length]");
-    expect(worker2.prompt).toContain("short subject line");
+    expect(worker2.prompt).toContain("commit-msg hook (the message `feat: add feature file`)");
+    expect(worker2.prompt).toContain("✖   scope may not be empty [scope-empty]");
+    expect(worker2.prompt).toContain("Conventional Commits message");
     expect(worker2.prompt).not.toContain("build log line");
     expect(worker2.prompt).not.toContain("pre-commit hook:");
     expect(worker2.prompt).not.toContain("\x1b[");
@@ -393,7 +393,7 @@ describe("retries and fix rounds", () => {
     expect(update.slice(update.indexOf("--id"), update.indexOf("--id") + 2)).toEqual(["--id", "77"]);
     const description = update.slice(update.indexOf("--description") + 1, update.indexOf("--output")).join("\n");
     expect(description).toMatch(/## Updated/);
-    expect(description).toMatch(/Commits added by that attempt[^\n]*\n- [0-9a-f]+ chief: Add feature file/);
+    expect(description).toMatch(/Commits added by that attempt[^\n]*\n- [0-9a-f]+ feat: add feature file/);
     expect(readFileSync(out.runLog!, "utf8")).toMatch(/Draft PR \[!77\]\([^)]+\) updated \(it was already open for this branch\)/);
   });
 
@@ -623,5 +623,31 @@ describe("hookRejection", () => {
   it("gives other hook managers the end of their output, ANSI stripped", () => {
     const text = hookRejection("husky - pre-commit\n\x1b[31mlint-staged failed\x1b[0m\n");
     expect(text).toBe("husky - pre-commit\nlint-staged failed");
+  });
+});
+
+describe("conventionalMessages", () => {
+  it("writes type: subject from the card title, lowering a capitalised first word", () => {
+    expect(conventionalMessages("Add feature file")).toEqual(["feat: add feature file"]);
+    expect(conventionalMessages("Fix the broken export.")).toEqual(["fix: fix the broken export"]);
+    expect(conventionalMessages("Releases 1: write the promotion design doc")).toEqual(["docs: releases 1: write the promotion design doc"]);
+  });
+
+  it("keeps an acronym as the first word", () => {
+    expect(conventionalMessages("ERA starters drop COP %")[0]).toBe("feat: ERA starters drop COP %");
+  });
+
+  it("offers a scoped message from the package most changed files sit in", () => {
+    const files = ["packages/agents/src/era/prompts.ts", "packages/agents/tests/era.test.ts", "apps/api/x.ts"];
+    expect(conventionalMessages("Add a rule", files)).toEqual(["feat: add a rule", "feat(agents): add a rule"]);
+  });
+
+  it("cuts a long title at a word so the first line fits 72 characters", () => {
+    const title = "ERA answers how current is the data from the data when the freshness lookup fails, per subject";
+    const [plain, scoped] = conventionalMessages(title, ["packages/agents/a.ts", "packages/agents/b.ts"]);
+    expect(plain!.length).toBeLessThanOrEqual(72);
+    expect(scoped!.length).toBeLessThanOrEqual(72);
+    expect(plain).toBe("feat: ERA answers how current is the data from the data when the");
+    expect(scoped!.startsWith("feat(agents): ERA answers")).toBe(true);
   });
 });

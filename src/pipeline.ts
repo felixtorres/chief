@@ -229,14 +229,67 @@ async function commitLeftovers(worktree: string, title: string): Promise<CommitR
   const status = await mustGit(["status", "--porcelain"], worktree);
   if (!status) return undefined;
   await mustGit(["add", "-A"], worktree);
-  const message = `chief: ${title}`;
-  const r = await git(["commit", "-m", message], worktree);
+  const changed = (await mustGit(["diff", "--cached", "--name-only"], worktree)).split("\n").filter(Boolean);
+  const messages = conventionalMessages(title, changed);
+  let r = await git(["commit", "-m", messages[0]!], worktree);
+  // A commitlint that requires a scope rejects the scopeless message: try the scoped one.
+  for (const message of messages.slice(1)) {
+    if (r.code === 0) break;
+    r = await git(["commit", "-m", message], worktree);
+  }
   if (r.code === 0) return undefined;
+  const message = messages.at(-1)!;
   // git stops at the first hook that fails, so its output names one; run each hook alone to know both.
   const pre = await hookRun(worktree, "pre-commit");
   const msg = await commitMessageRejection(worktree, message);
   const parts = [pre && `pre-commit hook:\n${pre}`, msg && `commit-msg hook (the message \`${message}\`):\n${msg}`].filter(Boolean);
   return { message: msg !== undefined, detail: parts.length ? parts.join("\n\n") : hookRejection(`${r.stdout}\n${r.stderr}`) };
+}
+
+/** The longest first line Chief writes: Conventional Commits' common limit. */
+export const COMMIT_HEADER_MAX = 72;
+
+/**
+ * Conventional Commits messages for a card, most likely first: `type: subject`, then
+ * `type(scope): subject` with the package or folder most of the changed files sit in.
+ * The type comes from the card's title (fix only for a title that starts with fix or names a
+ * bug, a break, a regression or a crash; docs, test, refactor; else feat); the
+ * subject is the title with a capitalised first word lowered (acronyms such as ERA stay)
+ * and no trailing period, cut at a word so the first line fits COMMIT_HEADER_MAX.
+ */
+export function conventionalMessages(title: string, changedFiles: string[] = []): string[] {
+  const t = title.trim();
+  const type = /^fix(es|ed)?\b|\b(bug|broken|regression|crash(es|ing)?)\b/i.test(t)
+    ? "fix"
+    : /\b(docs?|readme|documentation|design doc)\b/i.test(t)
+      ? "docs"
+      : /^(tests?|add tests?|cover)\b/i.test(t)
+        ? "test"
+        : /^(refactor|rename|move|extract|simplify)\b/i.test(t)
+          ? "refactor"
+          : "feat";
+  let subject = t.replace(/[.\s]+$/, "");
+  if (/^[A-Z][a-z]/.test(subject)) subject = subject[0]!.toLowerCase() + subject.slice(1);
+  const scope = commitScope(changedFiles);
+  const fit = (prefix: string) => {
+    const room = COMMIT_HEADER_MAX - prefix.length;
+    if (subject.length <= room) return prefix + subject;
+    const cut = subject.slice(0, room + 1).replace(/\s+\S*$/, "").replace(/[\s,;:(-]+$/, "");
+    return prefix + (cut || subject.slice(0, room));
+  };
+  const plain = fit(`${type}: `);
+  return scope ? [plain, fit(`${type}(${scope}): `)] : [plain];
+}
+
+/** The package or folder most changed files sit in (packages/agents/... -> agents), if any. */
+function commitScope(files: string[]): string | undefined {
+  const counts = new Map<string, number>();
+  for (const f of files) {
+    const parts = f.split("/");
+    const scope = /^(packages|apps|libs|services|cmd|internal|pkg|src)$/.test(parts[0] ?? "") && parts.length > 2 ? parts[1] : parts.length > 1 ? parts[0] : undefined;
+    if (scope && /^[a-z0-9][a-z0-9-]*$/.test(scope)) counts.set(scope, (counts.get(scope) ?? 0) + 1);
+  }
+  return [...counts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
 }
 
 /** Run one git hook: its readable rejection, or undefined if it passes or the repo has none. */
@@ -300,8 +353,8 @@ export function hookRejection(output: string, maxLines = 30, maxChars = 3000): s
 /** What the worker is told when the repo's hooks rejected Chief's fallback commit. */
 export function commitRejectionFeedback(title: string, rejected: CommitRejection): string {
   return rejected.message
-    ? `Your changes are not committed: this repo's hooks rejected Chief's fallback commit \`chief: ${title}\`:\n${rejected.detail}\n\n${rejected.detail.startsWith("pre-commit") ? "Fix what the pre-commit hook reports, then commit" : "Commit"} them yourself (git add, git commit) with a message that hook accepts: this repo's convention, with a short subject line (commit-msg hooks often cap it, commonly at 72 or 100 characters). Then finish.`
-    : `Your changes are not committed: this repo's commit hooks rejected the commit:\n${rejected.detail}\n\nFix what failed, commit (git add, git commit) with a message in this repo's convention and a short subject line, then finish.`;
+    ? `Your changes are not committed: this repo's hooks rejected Chief's fallback commit for "${title}":\n${rejected.detail}\n\n${rejected.detail.startsWith("pre-commit") ? "Fix what the pre-commit hook reports, then commit" : "Commit"} them yourself (git add, git commit) with a Conventional Commits message that hook accepts: \`type(scope): subject\`, using a scope from this repo's \`git log\` when its hook requires one, first line at most 72 characters. Then finish.`
+    : `Your changes are not committed: this repo's commit hooks rejected the commit:\n${rejected.detail}\n\nFix what failed, then commit (git add, git commit) with a Conventional Commits message, first line at most 72 characters, and finish.`;
 }
 
 async function commitCount(worktree: string, base: string): Promise<number> {
@@ -713,7 +766,7 @@ async function commitWithConventionalMessage(
   recipeId: string,
 ): Promise<{ rejected?: string; skippedHooks?: boolean }> {
   const what = `add ${file} rule from Chief recipe ${recipeId}`;
-  const messages = [`docs(repo): ${what}`, `docs: ${what}`, `chore: ${what}`, `chief: ${what}`];
+  const messages = [`docs(repo): ${what}`, `docs: ${what}`, `chore(repo): ${what}`, `chore: ${what}`];
   let last = "";
   for (const message of messages) {
     const r = await git(["commit", "-m", message], worktree);
